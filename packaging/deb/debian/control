@@ -1,0 +1,20 @@
+Source: iron-proxy
+Section: net
+Priority: optional
+Maintainer: iron-proxy maintainers <maintainers@ironsh.io>
+Build-Depends: debhelper-compat (= 13),
+               golang-go (>= 2:1.21~)
+Standards-Version: 4.6.2
+Homepage: https://github.com/ironsh/iron-proxy
+Rules-Requires-Root: no
+
+Package: iron-proxy
+Architecture: any
+Depends: ${misc:Depends}
+Description: enterprise-grade secure egress proxy
+ iron-proxy intercepts outbound traffic, enforces egress rules, injects
+ secrets (AWS, GCP, 1Password, …), transforms HTTP/HTTPS requests and
+ responses, and provides a built-in DNS server for transparent proxying.
+ .
+ Go 1.26+ is required to build. If the distro package is older, install
+ a newer toolchain from https://go.dev/dl/ before building.

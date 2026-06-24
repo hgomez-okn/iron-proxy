@@ -1,0 +1,12 @@
+/var/log/iron-proxy/*.log {
+    daily
+    compress
+    delaycompress
+    missingok
+    notifempty
+    rotate 30
+    dateext
+    dateformat -%Y%m%d
+    create 0640 ironpx ironpx
+    copytruncate
+}

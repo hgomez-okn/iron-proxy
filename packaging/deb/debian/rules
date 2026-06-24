@@ -1,0 +1,28 @@
+#!/usr/bin/make -f
+
+export DH_VERBOSE := 1
+export CGO_ENABLED := 0
+export GOFLAGS := -mod=vendor
+export GONOSUMCHECK := *
+
+PKG_VERSION := $(shell dpkg-parsechangelog --show-field Version)
+
+%:
+	dh $@
+
+override_dh_auto_build:
+	go build \
+		-ldflags "-s -w -X github.com/ironsh/iron-proxy/internal/version.Version=$(PKG_VERSION)" \
+		-o iron-proxy \
+		./cmd/iron-proxy
+
+override_dh_auto_test:
+	# integration tests require external services; skip during package build
+
+override_dh_auto_install:
+	install -D -m 0755 iron-proxy \
+		debian/iron-proxy/usr/bin/iron-proxy
+	install -D -m 0640 iron-proxy.example.yaml \
+		debian/iron-proxy/etc/iron-proxy/iron-proxy.yaml
+	install -d -m 0750 debian/iron-proxy/var/lib/iron-proxy
+	install -d -m 0750 debian/iron-proxy/var/log/iron-proxy

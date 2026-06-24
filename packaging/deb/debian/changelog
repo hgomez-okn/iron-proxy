@@ -1,0 +1,5 @@
+iron-proxy (0.45.0-1) trixie; urgency=medium
+
+  * Initial Debian package for Debian 13 (Trixie)
+
+ -- iron-proxy maintainers <maintainers@ironsh.io>  Wed, 24 Jun 2026 00:00:00 +0000

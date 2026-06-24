@@ -1,0 +1,23 @@
+#!/bin/sh
+set -e
+
+case "$1" in
+    configure)
+        if ! getent group ironpx >/dev/null 2>&1; then
+            addgroup --system ironpx
+        fi
+        if ! getent passwd ironpx >/dev/null 2>&1; then
+            adduser --system \
+                    --ingroup ironpx \
+                    --home /var/lib/iron-proxy \
+                    --no-create-home \
+                    --gecos "iron-proxy service account" \
+                    --shell /usr/sbin/nologin \
+                    ironpx
+        fi
+        chown ironpx:ironpx /var/lib/iron-proxy /var/log/iron-proxy
+        chown root:ironpx /etc/iron-proxy/iron-proxy.yaml
+        ;;
+esac
+
+#DEBHELPER#

@@ -1,0 +1,16 @@
+#!/bin/sh
+set -e
+
+case "$1" in
+    purge)
+        rm -rf /var/lib/iron-proxy /var/log/iron-proxy /etc/iron-proxy
+        if getent passwd ironpx >/dev/null 2>&1; then
+            deluser --system ironpx || true
+        fi
+        if getent group ironpx >/dev/null 2>&1; then
+            delgroup --system ironpx || true
+        fi
+        ;;
+esac
+
+#DEBHELPER#
