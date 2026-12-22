@@ -1,4 +1,4 @@
-// Command iron-proxy runs the MITM HTTP/HTTPS proxy with built-in DNS server.
+// Command iron-proxy runs HTTP/HTTPS, DNS, and optional Postgres and SSH listeners.
 package main
 
 import (
@@ -9,8 +9,11 @@ import (
 	"fmt"
 	"log/slog"
 	"net"
+	"net/http"
 	"os"
 	"os/signal"
+	"strconv"
+	"strings"
 	"syscall"
 	"time"
 
@@ -21,11 +24,16 @@ import (
 	"github.com/ironsh/iron-proxy/internal/dnsguard"
 	"github.com/ironsh/iron-proxy/internal/management"
 	"github.com/ironsh/iron-proxy/internal/mcp"
+	"github.com/ironsh/iron-proxy/internal/mcpgateway"
 	"github.com/ironsh/iron-proxy/internal/metrics"
 	iotel "github.com/ironsh/iron-proxy/internal/otel"
 	"github.com/ironsh/iron-proxy/internal/postgres"
 	"github.com/ironsh/iron-proxy/internal/proxy"
+	"github.com/ironsh/iron-proxy/internal/responseretry"
+	"github.com/ironsh/iron-proxy/internal/sshproxy"
+	"github.com/ironsh/iron-proxy/internal/tenancy"
 	"github.com/ironsh/iron-proxy/internal/transform"
+	"github.com/ironsh/iron-proxy/internal/transform/secrets"
 	"github.com/ironsh/iron-proxy/internal/version"
 
 	// Register built-in transforms.
@@ -56,6 +64,7 @@ func main() {
 	}
 
 	configPath := flag.String("config", "", "path to iron-proxy YAML config file")
+	requireSSH := flag.Bool("ssh", false, "require SSH configuration at startup")
 	tokenFlag := flag.String("token", "", "control plane bearer token (managed mode)")
 	flag.Parse()
 
@@ -104,7 +113,7 @@ func main() {
 
 	// errc collects fatal errors from all background goroutines: servers
 	// and (in managed mode) the config poller.
-	errc := make(chan error, 5)
+	errc := make(chan error, 6)
 
 	// The postgres listener comes from the local YAML postgres: block
 	// (self-managed proxies, inline DSNs) and, in managed mode, has additional
@@ -120,12 +129,13 @@ func main() {
 
 	var holder *transform.PipelineHolder
 	var mcpHolder *mcp.PolicyHolder
+	var gatewayHolder *mcpgateway.Holder
 	var otelCfg iotel.ExportConfig
 	var poller *controlplane.Poller
 
 	if managed {
 		var ingestToken string
-		holder, mcpHolder, ingestToken, pgListener, poller = initManaged(ctx, cfg, bodyLimits, errc, proxyToken, pgManager, localPgListener, logger)
+		holder, mcpHolder, gatewayHolder, ingestToken, pgListener, poller = initManaged(ctx, cfg, bodyLimits, errc, proxyToken, pgManager, localPgListener, logger)
 		if ingestToken != "" {
 			otelCfg.DefaultEndpoint = "https://ingest.iron.sh/v1/logs"
 			otelCfg.DefaultHeaders = map[string]string{
@@ -133,12 +143,24 @@ func main() {
 			}
 		}
 	} else {
-		holder, mcpHolder = initStandalone(cfg, bodyLimits, logger)
+		holder, mcpHolder, gatewayHolder = initStandalone(cfg, bodyLimits, logger)
 	}
 
 	// 5. Validate the fully-assembled config.
 	if err := config.Validate(cfg); err != nil {
 		fmt.Fprintf(os.Stderr, "error: %v\n", err)
+		os.Exit(1)
+	}
+	// Tenancy serves many tenants from per-token configs; managed mode binds
+	// the whole proxy to one control-plane principal. They cannot combine.
+	if cfg.Tenancy.Enabled && managed {
+		fmt.Fprintln(os.Stderr, "error: tenancy cannot be combined with managed mode (IRON_PROXY_TOKEN)")
+		os.Exit(1)
+	}
+	// The Postgres and SSH listeners have no tenant binding: in a shared
+	// proxy they would serve every tenant with the proxy's own config.
+	if cfg.Tenancy.Enabled && (cfg.Postgres.Kind != 0 || cfg.SSH.Kind != 0 || *requireSSH) {
+		fmt.Fprintln(os.Stderr, "error: tenancy cannot be combined with the postgres or ssh listeners")
 		os.Exit(1)
 	}
 
@@ -156,6 +178,16 @@ func main() {
 		logger.Info("OTEL audit export enabled")
 	}
 	holder.Load().SetAuditFunc(auditFunc)
+
+	var tenancyCache *tenancy.Cache
+	if cfg.Tenancy.Enabled {
+		tenancyCache, err = initTenancy(cfg, bodyLimits, auditFunc, logger)
+		if err != nil {
+			logger.Error("initializing tenancy", slog.String("error", err.Error()))
+			os.Exit(1)
+		}
+		logger.Info("tenancy mode enabled", slog.String("config_url", cfg.Tenancy.Config.URL))
+	}
 
 	// Initialize cert cache. Not needed in sni-only mode since TLS is never
 	// terminated and no leaf certs are generated.
@@ -208,6 +240,49 @@ func main() {
 			slog.Any("cidrs", cfg.Proxy.UpstreamDenyCIDRs.Values),
 		)
 	}
+	// In tenancy mode, tenant configs choose token endpoints and secret
+	// backends, so transforms' own outbound calls must pass the same deny
+	// list as upstream requests. Tenant pipelines are built lazily, after
+	// this. Other modes keep their direct dialers (instance metadata
+	// credentials would otherwise be blocked by the default deny list).
+	if tenancyCache != nil {
+		transform.SetOutboundDialer((&net.Dialer{
+			Timeout:   30 * time.Second,
+			KeepAlive: 30 * time.Second,
+			Resolver:  resolver,
+			Control:   guard.DialControl,
+		}).DialContext)
+	}
+
+	sshServer, sshListener, err := sshproxy.LoadFromNode(ctx, cfg.SSH, guard, auditFunc, logger)
+	if err == nil && *requireSSH && sshServer == nil {
+		err = fmt.Errorf("SSH configuration required")
+	}
+	if err != nil {
+		logger.Error("initializing SSH listener", slog.String("error", err.Error()))
+		os.Exit(1)
+	}
+	if sshListener != nil {
+		defer func() {
+			if err := sshListener.Close(); err != nil && !errors.Is(err, net.ErrClosed) {
+				logger.Error("closing SSH listener", slog.String("error", err.Error()))
+			}
+		}()
+	}
+
+	responseRetryHandler, responseRetryStatuses, err := responseRetryHandlerFromEnv(
+		os.Getenv,
+		time.Duration(cfg.Proxy.UpstreamResponseHeaderTimeout),
+		resolver,
+		guard,
+	)
+	if err != nil {
+		logger.Error("initializing response retry handler", slog.String("error", err.Error()))
+		os.Exit(1)
+	}
+	if responseRetryHandler != nil {
+		logger.Info("response retry handler enabled", slog.Any("statuses", responseRetryStatuses))
+	}
 
 	// Initialize proxy.
 	p := proxy.New(proxy.Options{
@@ -220,13 +295,16 @@ func main() {
 		Resolver:                      resolver,
 		Guard:                         guard,
 		MCPPolicy:                     mcpHolder,
+		MCPGateway:                    gatewayHolder,
+		ResponseRetryHandler:          responseRetryHandler,
 		Logger:                        logger,
 		UpstreamResponseHeaderTimeout: time.Duration(cfg.Proxy.UpstreamResponseHeaderTimeout),
 		UpstreamProxy:                 cfg.Proxy.UpstreamProxy.ProxyFunc(),
 		// Managed proxies fail closed until the first control-plane config
 		// has been applied; an un-synced pipeline would otherwise pass
 		// requests through with placeholder credentials intact.
-		Ready: managedReady(poller),
+		Ready:   managedReady(poller),
+		Tenancy: tenancyCache,
 	})
 
 	// Initialize metrics server.
@@ -246,9 +324,20 @@ func main() {
 			mgmtOpts.Status = func() any { return poller.Status() }
 			mgmtOpts.SyncNow = poller.Poke
 		} else {
-			mgmtOpts.Reload = newReloadFunc(*configPath, holder, mcpHolder, pgManager, bodyLimits, logger)
+			mgmtOpts.Reload = newReloadFunc(*configPath, holder, mcpHolder, gatewayHolder, pgManager, bodyLimits, logger)
 		}
 		mgmtServer = management.New(mgmtOpts)
+	}
+
+	var sshDone chan struct{}
+	if sshServer != nil {
+		sshDone = make(chan struct{})
+		go func() {
+			defer close(sshDone)
+			if err := sshServer.Serve(ctx, sshListener); err != nil {
+				errc <- fmt.Errorf("ssh: %w", err)
+			}
+		}()
 	}
 
 	// Start services.
@@ -322,6 +411,14 @@ func main() {
 		logger.Error("postgres server shutdown error", slog.String("error", err.Error()))
 	}
 
+	if sshDone != nil {
+		select {
+		case <-sshDone:
+		case <-shutdownCtx.Done():
+			logger.Error("SSH shutdown timed out")
+		}
+	}
+
 	logger.Info("iron-proxy stopped")
 }
 
@@ -333,7 +430,7 @@ func main() {
 //
 // Initial MCP policy preference: control-plane-supplied mcp block first, then
 // fall back to cfg.MCP from the YAML if the sync did not include one.
-func initManaged(ctx context.Context, cfg *config.Config, bodyLimits transform.BodyLimits, errc chan<- error, proxyToken string, pgManager *postgres.Manager, localPgListener *postgres.Listener, logger *slog.Logger) (*transform.PipelineHolder, *mcp.PolicyHolder, string, *postgres.Listener, *controlplane.Poller) {
+func initManaged(ctx context.Context, cfg *config.Config, bodyLimits transform.BodyLimits, errc chan<- error, proxyToken string, pgManager *postgres.Manager, localPgListener *postgres.Listener, logger *slog.Logger) (*transform.PipelineHolder, *mcp.PolicyHolder, *mcpgateway.Holder, string, *postgres.Listener, *controlplane.Poller) {
 	cpURL := envOrDefault("IRON_CONTROL_PLANE_URL", "https://api.iron.sh")
 	logger.Info("starting in managed mode", slog.String("control_plane_url", cpURL))
 
@@ -390,6 +487,15 @@ func initManaged(ctx context.Context, cfg *config.Config, bodyLimits transform.B
 		logger.Error("building initial mcp policy", slog.String("error", err.Error()))
 		os.Exit(1)
 	}
+	gateway, err := mcpgateway.LoadFromNode(cfg.MCPGateway)
+	if err != nil {
+		logger.Error("building initial mcp gateway", slog.String("error", err.Error()))
+		os.Exit(1)
+	}
+	if gateway != nil {
+		logger.Info("mcp gateway enabled")
+	}
+	gatewayHolder := mcpgateway.NewHolder(gateway)
 
 	// Compute the initial postgres listener: the local YAML listener with any
 	// control-plane-synced routes layered on when its env vars are present. If
@@ -428,7 +534,51 @@ func initManaged(ctx context.Context, cfg *config.Config, bodyLimits transform.B
 		errc <- poller.Run(ctx)
 	}()
 
-	return holder, mcpHolder, ingestToken, pgListener, poller
+	return holder, mcpHolder, gatewayHolder, ingestToken, pgListener, poller
+}
+
+// initTenancy builds the tenant cache. A tenant's pipeline is the YAML
+// transforms (applied to every tenant) followed by the tenant's own config,
+// with the secret sources tenancy forbids stripped out first.
+func initTenancy(cfg *config.Config, bodyLimits transform.BodyLimits, auditFunc transform.AuditFunc, logger *slog.Logger) (*tenancy.Cache, error) {
+	keys, err := tenancy.ParsePublicKeys(os.Getenv(tenancy.PublicKeysEnv))
+	if err != nil {
+		return nil, fmt.Errorf("%s: %w", tenancy.PublicKeysEnv, err)
+	}
+	controlPlaneToken := os.Getenv(tenancy.ControlPlaneTokenEnv)
+	if controlPlaneToken == "" {
+		return nil, fmt.Errorf("%s is required", tenancy.ControlPlaneTokenEnv)
+	}
+	build := func(rules, secretsRaw, transformsRaw json.RawMessage) (*transform.Pipeline, error) {
+		secretsRaw, transformsRaw, dropped, err := secrets.RestrictTenantSources(secretsRaw, transformsRaw)
+		if err != nil {
+			return nil, fmt.Errorf("restricting tenant sources: %w", err)
+		}
+		for _, reason := range dropped {
+			logger.Warn("dropped tenant credential", slog.String("reason", reason))
+		}
+		tenantTransforms, err := config.TransformsFromSync(rules, secretsRaw, transformsRaw)
+		if err != nil {
+			return nil, fmt.Errorf("parsing tenant config: %w", err)
+		}
+		all := append(append([]config.Transform(nil), cfg.Transforms...), tenantTransforms...)
+		pipeline, err := buildPipeline(all, bodyLimits, logger)
+		if err != nil {
+			return nil, err
+		}
+		pipeline.SetAuditFunc(auditFunc)
+		return pipeline, nil
+	}
+	return tenancy.New(tenancy.Options{
+		Verifier:          tenancy.NewVerifier(keys, cfg.Tenancy.Token.Issuer, cfg.Tenancy.Token.Audience),
+		URL:               cfg.Tenancy.Config.URL,
+		ControlPlaneToken: controlPlaneToken,
+		HTTPClient:        &http.Client{Timeout: 10 * time.Second},
+		FreshFor:          time.Duration(cfg.Tenancy.Config.FreshFor),
+		StaleFor:          time.Duration(cfg.Tenancy.Config.StaleFor),
+		Build:             build,
+		Logger:            logger,
+	}), nil
 }
 
 // managedReady gates the proxy on the first applied control-plane config.
@@ -462,7 +612,7 @@ func buildInitialMCPHolder(cfg *config.Config, initialMCP json.RawMessage, logge
 }
 
 // initStandalone builds the pipeline and MCP policy from the YAML config.
-func initStandalone(cfg *config.Config, bodyLimits transform.BodyLimits, logger *slog.Logger) (*transform.PipelineHolder, *mcp.PolicyHolder) {
+func initStandalone(cfg *config.Config, bodyLimits transform.BodyLimits, logger *slog.Logger) (*transform.PipelineHolder, *mcp.PolicyHolder, *mcpgateway.Holder) {
 	pipeline, err := buildPipeline(cfg.Transforms, bodyLimits, logger)
 	if err != nil {
 		logger.Error("building transform pipeline", slog.String("error", err.Error()))
@@ -476,7 +626,15 @@ func initStandalone(cfg *config.Config, bodyLimits transform.BodyLimits, logger 
 	if mcpPolicy != nil {
 		logger.Info("mcp policy enabled")
 	}
-	return transform.NewPipelineHolder(pipeline), mcp.NewPolicyHolder(mcpPolicy)
+	gateway, err := mcpgateway.LoadFromNode(cfg.MCPGateway)
+	if err != nil {
+		logger.Error("loading mcp gateway", slog.String("error", err.Error()))
+		os.Exit(1)
+	}
+	if gateway != nil {
+		logger.Info("mcp gateway enabled")
+	}
+	return transform.NewPipelineHolder(pipeline), mcp.NewPolicyHolder(mcpPolicy), mcpgateway.NewHolder(gateway)
 }
 
 // applyPipelineSync builds a new pipeline from a sync payload and atomically
@@ -634,7 +792,7 @@ func applyPostgresSync(ctx context.Context, mgr *postgres.Manager, local *postgr
 // wrapped in *management.ValidationError so the management server returns
 // 422 and the existing state is left untouched. Validation runs for every
 // component before any state is mutated.
-func newReloadFunc(configPath string, holder *transform.PipelineHolder, mcpHolder *mcp.PolicyHolder, pgManager *postgres.Manager, bodyLimits transform.BodyLimits, logger *slog.Logger) management.ReloadFunc {
+func newReloadFunc(configPath string, holder *transform.PipelineHolder, mcpHolder *mcp.PolicyHolder, gatewayHolder *mcpgateway.Holder, pgManager *postgres.Manager, bodyLimits transform.BodyLimits, logger *slog.Logger) management.ReloadFunc {
 	return func(ctx context.Context) error {
 		newCfg, err := config.LoadConfig(configPath)
 		if err != nil {
@@ -651,6 +809,10 @@ func newReloadFunc(configPath string, holder *transform.PipelineHolder, mcpHolde
 		if err != nil {
 			return &management.ValidationError{Err: err}
 		}
+		newGateway, err := mcpgateway.LoadFromNode(newCfg.MCPGateway)
+		if err != nil {
+			return &management.ValidationError{Err: err}
+		}
 		newPgListener, err := postgres.LoadFromNode(newCfg.Postgres, logger)
 		if err != nil {
 			return &management.ValidationError{Err: err}
@@ -658,6 +820,7 @@ func newReloadFunc(configPath string, holder *transform.PipelineHolder, mcpHolde
 		newPipeline.SetAuditFunc(holder.Load().AuditFunc())
 		holder.Store(newPipeline)
 		mcpHolder.Store(newPolicy)
+		gatewayHolder.Store(newGateway)
 		pgManager.Reload(ctx, newPgListener)
 		logger.Info("pipeline reloaded via management API",
 			slog.String("transforms", newPipeline.Names()),
@@ -689,4 +852,66 @@ func envOrDefault(key, def string) string {
 		return v
 	}
 	return def
+}
+
+func parseResponseRetryStatuses(value string) ([]int, error) {
+	var statuses []int
+	for _, part := range splitCommaSeparated(value) {
+		status, err := strconv.Atoi(part)
+		if err != nil {
+			return nil, fmt.Errorf("invalid status %q", part)
+		}
+		statuses = append(statuses, status)
+	}
+	return statuses, nil
+}
+
+func responseRetryHandlerFromEnv(getenv func(string) string, timeout time.Duration, resolver *net.Resolver, guard *dnsguard.Guard) (*responseretry.Handler, []int, error) {
+	handlerURL := getenv("IRON_RESPONSE_RETRY_HANDLER_URL")
+	if handlerURL == "" {
+		return nil, nil, nil
+	}
+	allowHTTPValue := getenv("IRON_RESPONSE_RETRY_HANDLER_ALLOW_HTTP")
+	if allowHTTPValue == "" {
+		allowHTTPValue = "false"
+	}
+	allowHTTP, err := strconv.ParseBool(allowHTTPValue)
+	if err != nil {
+		return nil, nil, fmt.Errorf("parse HTTP allowance: %w", err)
+	}
+	statuses, err := parseResponseRetryStatuses(getenv("IRON_RESPONSE_RETRY_STATUSES"))
+	if err != nil {
+		return nil, nil, fmt.Errorf("parse statuses: %w", err)
+	}
+	completionHeaders := getenv("IRON_RESPONSE_RETRY_COMPLETION_HEADERS")
+	if completionHeaders == "" {
+		completionHeaders = "Payment-Receipt"
+	}
+	handler, err := responseretry.New(responseretry.Options{
+		AuthorizeEndpoint: handlerURL,
+		CompleteEndpoint:  getenv("IRON_RESPONSE_RETRY_COMPLETE_URL"),
+		Token:             getenv("IRON_RESPONSE_RETRY_HANDLER_TOKEN"),
+		SandboxID:         getenv("IRON_RESPONSE_RETRY_HANDLER_SANDBOX_ID"),
+		Statuses:          statuses,
+		AllowHTTP:         allowHTTP,
+		CompletionHeaders: splitCommaSeparated(completionHeaders),
+		AllowCIDRs:        splitCommaSeparated(getenv("IRON_RESPONSE_RETRY_HANDLER_ALLOW_CIDRS")),
+		Resolver:          resolver,
+		Guard:             guard,
+		ClientTimeout:     timeout,
+	})
+	if err != nil {
+		return nil, nil, err
+	}
+	return handler, statuses, nil
+}
+
+func splitCommaSeparated(value string) []string {
+	var values []string
+	for _, part := range strings.Split(value, ",") {
+		if part = strings.TrimSpace(part); part != "" {
+			values = append(values, part)
+		}
+	}
+	return values
 }

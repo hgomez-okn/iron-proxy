@@ -11,13 +11,16 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"testing"
 	"time"
 
 	"github.com/stretchr/testify/require"
+	"gopkg.in/yaml.v3"
 
 	"github.com/ironsh/iron-proxy/internal/certcache"
 	"github.com/ironsh/iron-proxy/internal/transform"
+	_ "github.com/ironsh/iron-proxy/internal/transform/allowlist"
 )
 
 func startTunnelProxy(t *testing.T, transforms []transform.Transformer) (*Proxy, string, *x509.CertPool) {
@@ -167,26 +170,125 @@ func TestTunnel_CONNECT_HTTPS_MITM(t *testing.T) {
 	defer resp2.Body.Close()
 
 	require.Equal(t, http.StatusOK, resp2.StatusCode)
+	require.False(t, resp2.Close)
 
 	body, err := io.ReadAll(resp2.Body)
 	require.NoError(t, err)
 	require.Equal(t, "hello from tls tunnel", string(body))
+
+	req2, err := http.NewRequest("GET", fmt.Sprintf("https://%s/again", fakeHost), nil)
+	require.NoError(t, err)
+
+	err = req2.Write(tlsConn)
+	require.NoError(t, err)
+
+	resp3, err := http.ReadResponse(tlsBr, req2)
+	require.NoError(t, err)
+	defer resp3.Body.Close()
+
+	require.Equal(t, http.StatusOK, resp3.StatusCode)
+	body, err = io.ReadAll(resp3.Body)
+	require.NoError(t, err)
+	require.Equal(t, "hello from tls tunnel", string(body))
 }
 
-func TestTunnel_CONNECT_MethodNotAllowed(t *testing.T) {
+func TestTunnel_HTTPProxyAbsoluteForm(t *testing.T) {
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		require.Equal(t, "/test?x=1", r.RequestURI)
+		w.Header().Set("X-Tunnel-HTTP", "true")
+		w.WriteHeader(http.StatusOK)
+		_, _ = fmt.Fprint(w, "hello from http proxy")
+	}))
+	defer upstream.Close()
+
+	_, tunnelAddr, _ := startTunnelProxy(t, nil)
+
+	proxyURL, err := url.Parse("http://" + tunnelAddr)
+	require.NoError(t, err)
+	transport := &http.Transport{Proxy: http.ProxyURL(proxyURL)}
+	defer transport.CloseIdleConnections()
+
+	client := &http.Client{Transport: transport}
+	resp, err := client.Get(upstream.URL + "/test?x=1")
+	require.NoError(t, err)
+	defer resp.Body.Close()
+
+	require.Equal(t, http.StatusOK, resp.StatusCode)
+	require.Equal(t, "true", resp.Header.Get("X-Tunnel-HTTP"))
+	body, err := io.ReadAll(resp.Body)
+	require.NoError(t, err)
+	require.Equal(t, "hello from http proxy", string(body))
+}
+
+func TestTunnel_BodylessRequestFraming(t *testing.T) {
+	type observation struct {
+		method           string
+		contentLength    int64
+		transferEncoding []string
+		body             []byte
+		err              error
+	}
+	received := make(chan observation, 1)
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, err := io.ReadAll(r.Body)
+		received <- observation{r.Method, r.ContentLength, r.TransferEncoding, body, err}
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	defer upstream.Close()
+
+	_, tunnelAddr, _ := startTunnelProxy(t, nil)
+
+	cases := []struct {
+		name, method, header string
+	}{
+		{name: "MKCOL", method: "MKCOL"},
+		{name: "MKCOL with Content-Length zero", method: "MKCOL", header: "Content-Length: 0\r\n"},
+		{name: "DELETE", method: http.MethodDelete},
+		{name: "PROPFIND", method: "PROPFIND"},
+		{name: "POST with Content-Length zero", method: http.MethodPost, header: "Content-Length: 0\r\n"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			conn, err := net.DialTimeout("tcp", tunnelAddr, 5*time.Second)
+			require.NoError(t, err)
+			defer conn.Close()
+			require.NoError(t, conn.SetDeadline(time.Now().Add(5*time.Second)))
+
+			// Write the request directly so both missing and explicit Content-Length: 0 reach the proxy.
+			_, err = fmt.Fprintf(conn, "%s %s/collection/ HTTP/1.1\r\nHost: %s\r\n%s\r\n",
+				tc.method, upstream.URL, upstream.Listener.Addr(), tc.header)
+			require.NoError(t, err)
+			resp, err := http.ReadResponse(bufio.NewReader(conn), nil)
+			require.NoError(t, err)
+			require.NoError(t, resp.Body.Close())
+			require.Equal(t, http.StatusNoContent, resp.StatusCode)
+
+			got := <-received
+			require.Equal(t, tc.method, got.method)
+			require.NoError(t, got.err)
+			require.Equal(t, int64(0), got.contentLength)
+			require.Empty(t, got.body)
+			require.Empty(t, got.transferEncoding)
+		})
+	}
+}
+
+func TestTunnel_HTTPProxyRejectsAbsoluteFormHTTPS(t *testing.T) {
 	_, tunnelAddr, _ := startTunnelProxy(t, nil)
 
 	conn, err := net.DialTimeout("tcp", tunnelAddr, 5*time.Second)
 	require.NoError(t, err)
 	defer conn.Close()
 
-	_, err = fmt.Fprintf(conn, "GET /test HTTP/1.1\r\nHost: example.com\r\n\r\n")
+	_, err = fmt.Fprintf(conn, "GET https://example.com/test HTTP/1.1\r\nHost: example.com\r\n\r\n")
 	require.NoError(t, err)
 
 	br := bufio.NewReader(conn)
 	resp, err := http.ReadResponse(br, nil)
 	require.NoError(t, err)
-	require.Equal(t, http.StatusMethodNotAllowed, resp.StatusCode)
+	defer resp.Body.Close()
+
+	require.Equal(t, http.StatusBadRequest, resp.StatusCode)
 }
 
 func TestTunnel_SOCKS5_HTTP(t *testing.T) {
@@ -348,6 +450,14 @@ func TestTunnel_TransformReject(t *testing.T) {
 	resp, err := http.ReadResponse(br, nil)
 	require.NoError(t, err)
 	require.Equal(t, http.StatusForbidden, resp.StatusCode)
+	_, err = io.ReadAll(resp.Body)
+	require.NoError(t, err)
+	require.NoError(t, resp.Body.Close())
+
+	err = conn.SetReadDeadline(time.Now().Add(500 * time.Millisecond))
+	require.NoError(t, err)
+	_, err = br.Peek(1)
+	require.ErrorIs(t, err, io.EOF)
 }
 
 func TestTunnel_CONNECTHeadersAndRejectResponse(t *testing.T) {
@@ -521,4 +631,485 @@ func (t *tunnelInfoTransform) TransformRequest(_ context.Context, tctx *transfor
 
 func (t *tunnelInfoTransform) TransformResponse(_ context.Context, _ *transform.TransformContext, _ *http.Request, _ *http.Response) (*transform.TransformResult, error) {
 	return &transform.TransformResult{Action: transform.ActionContinue}, nil
+}
+
+// dialCONNECT dials the tunnel listener, issues CONNECT for target, and
+// returns the connection plus a reader positioned after the 200 reply.
+func dialCONNECT(t *testing.T, tunnelAddr, target string) (net.Conn, *bufio.Reader) {
+	t.Helper()
+
+	conn, err := net.DialTimeout("tcp", tunnelAddr, 5*time.Second)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = conn.Close() })
+
+	_, err = fmt.Fprintf(conn, "CONNECT %s HTTP/1.1\r\nHost: %s\r\n\r\n", target, target)
+	require.NoError(t, err)
+
+	br := bufio.NewReader(conn)
+	resp, err := http.ReadResponse(br, nil)
+	require.NoError(t, err)
+	_ = resp.Body.Close()
+	require.Equal(t, http.StatusOK, resp.StatusCode)
+	return conn, br
+}
+
+// dialSOCKS5 dials the tunnel listener and completes a no-auth SOCKS5
+// CONNECT to target, which must be an IPv4 host:port.
+func dialSOCKS5(t *testing.T, tunnelAddr, target string) (net.Conn, *bufio.Reader) {
+	t.Helper()
+
+	conn, err := net.DialTimeout("tcp", tunnelAddr, 5*time.Second)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = conn.Close() })
+
+	targetHost, targetPortStr, err := net.SplitHostPort(target)
+	require.NoError(t, err)
+	ip := net.ParseIP(targetHost).To4()
+	require.NotNil(t, ip)
+	var port uint16
+	_, err = fmt.Sscanf(targetPortStr, "%d", &port)
+	require.NoError(t, err)
+
+	// Auth negotiation: version 5, 1 method (no auth)
+	_, err = conn.Write([]byte{0x05, 0x01, 0x00})
+	require.NoError(t, err)
+	authResp := make([]byte, 2)
+	_, err = io.ReadFull(conn, authResp)
+	require.NoError(t, err)
+	require.Equal(t, []byte{0x05, 0x00}, authResp)
+
+	connectReq := []byte{0x05, 0x01, 0x00, 0x01} // ver, cmd=connect, rsv, atyp=IPv4
+	connectReq = append(connectReq, ip...)
+	connectReq = binary.BigEndian.AppendUint16(connectReq, port)
+	_, err = conn.Write(connectReq)
+	require.NoError(t, err)
+
+	connectResp := make([]byte, 10)
+	_, err = io.ReadFull(conn, connectResp)
+	require.NoError(t, err)
+	require.Equal(t, byte(0x05), connectResp[0]) // version
+	require.Equal(t, byte(0x00), connectResp[1]) // success
+
+	return conn, bufio.NewReader(conn)
+}
+
+// startWebSocketUpstream starts a raw TCP server that accepts a single
+// connection, answers the upgrade request with 101, then hands the
+// connection to serve. The connection is closed when serve returns.
+func startWebSocketUpstream(t *testing.T, serve func(conn net.Conn, br *bufio.Reader)) string {
+	t.Helper()
+
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = ln.Close() })
+
+	go func() {
+		conn, err := ln.Accept()
+		if err != nil {
+			return
+		}
+		defer conn.Close()
+
+		br := bufio.NewReader(conn)
+		if _, err := http.ReadRequest(br); err != nil {
+			return
+		}
+		_, err = io.WriteString(conn, "HTTP/1.1 101 Switching Protocols\r\n"+
+			"Upgrade: websocket\r\nConnection: Upgrade\r\n\r\n")
+		if err != nil {
+			return
+		}
+		serve(conn, br)
+	}()
+
+	return ln.Addr().String()
+}
+
+// startWebSocketEchoUpstream is startWebSocketUpstream with an echo loop.
+func startWebSocketEchoUpstream(t *testing.T) string {
+	t.Helper()
+	return startWebSocketUpstream(t, func(conn net.Conn, br *bufio.Reader) {
+		_, _ = io.Copy(conn, br)
+	})
+}
+
+// wsUpgrade sends a WebSocket upgrade request for target over conn and
+// verifies the 101 response, leaving br positioned at the relayed stream.
+func wsUpgrade(t *testing.T, conn net.Conn, br *bufio.Reader, target string) {
+	t.Helper()
+
+	_, err := fmt.Fprintf(conn, "GET /ws HTTP/1.1\r\n"+
+		"Host: %s\r\n"+
+		"Upgrade: websocket\r\n"+
+		"Connection: Upgrade\r\n"+
+		"Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n"+
+		"Sec-WebSocket-Version: 13\r\n\r\n",
+		target)
+	require.NoError(t, err)
+
+	require.NoError(t, conn.SetReadDeadline(time.Now().Add(5*time.Second)))
+	resp, err := http.ReadResponse(br, nil)
+	require.NoError(t, err)
+	require.Equal(t, http.StatusSwitchingProtocols, resp.StatusCode)
+}
+
+// wsUpgradeAndEcho upgrades via wsUpgrade, then checks that payload bytes
+// echo back.
+func wsUpgradeAndEcho(t *testing.T, conn net.Conn, br *bufio.Reader, target string) {
+	t.Helper()
+
+	wsUpgrade(t, conn, br, target)
+
+	_, err := conn.Write([]byte("hello websocket"))
+	require.NoError(t, err)
+
+	buf := make([]byte, 4096)
+	require.NoError(t, conn.SetReadDeadline(time.Now().Add(5*time.Second)))
+	n, err := br.Read(buf)
+	require.NoError(t, err)
+	require.Equal(t, "hello websocket", string(buf[:n]))
+}
+
+func TestTunnel_CONNECT_WebSocket(t *testing.T) {
+	target := startWebSocketEchoUpstream(t)
+
+	_, tunnelAddr, _ := startTunnelProxy(t, nil)
+
+	conn, err := net.DialTimeout("tcp", tunnelAddr, 5*time.Second)
+	require.NoError(t, err)
+	defer conn.Close()
+
+	_, err = fmt.Fprintf(conn, "CONNECT %s HTTP/1.1\r\nHost: %s\r\n\r\n", target, target)
+	require.NoError(t, err)
+
+	br := bufio.NewReader(conn)
+	resp, err := http.ReadResponse(br, nil)
+	require.NoError(t, err)
+	require.Equal(t, http.StatusOK, resp.StatusCode)
+
+	wsUpgradeAndEcho(t, conn, br, target)
+}
+
+func TestTunnel_SOCKS5_WebSocket(t *testing.T) {
+	target := startWebSocketEchoUpstream(t)
+
+	_, tunnelAddr, _ := startTunnelProxy(t, nil)
+
+	conn, err := net.DialTimeout("tcp", tunnelAddr, 5*time.Second)
+	require.NoError(t, err)
+	defer conn.Close()
+
+	targetHost, targetPortStr, err := net.SplitHostPort(target)
+	require.NoError(t, err)
+
+	// SOCKS5 auth negotiation: version 5, 1 method (no auth)
+	_, err = conn.Write([]byte{0x05, 0x01, 0x00})
+	require.NoError(t, err)
+
+	authResp := make([]byte, 2)
+	_, err = io.ReadFull(conn, authResp)
+	require.NoError(t, err)
+	require.Equal(t, []byte{0x05, 0x00}, authResp)
+
+	// SOCKS5 connect request: IPv4
+	ip := net.ParseIP(targetHost).To4()
+	require.NotNil(t, ip)
+
+	var port uint16
+	_, err = fmt.Sscanf(targetPortStr, "%d", &port)
+	require.NoError(t, err)
+
+	connectReq := []byte{0x05, 0x01, 0x00, 0x01} // ver, cmd=connect, rsv, atyp=IPv4
+	connectReq = append(connectReq, ip...)
+	portBuf := make([]byte, 2)
+	binary.BigEndian.PutUint16(portBuf, port)
+	connectReq = append(connectReq, portBuf...)
+
+	_, err = conn.Write(connectReq)
+	require.NoError(t, err)
+
+	connectResp := make([]byte, 10)
+	_, err = io.ReadFull(conn, connectResp)
+	require.NoError(t, err)
+	require.Equal(t, byte(0x05), connectResp[0]) // version
+	require.Equal(t, byte(0x00), connectResp[1]) // success
+
+	wsUpgradeAndEcho(t, conn, bufio.NewReader(conn), target)
+}
+
+// wsEntryPaths are the ways a client reaches the WebSocket relay with a
+// plaintext client connection. Each opens a connection ready for the
+// upgrade request to target. The TLS-terminated paths (HTTPS listener,
+// CONNECT MITM) are absent: they dial upstream with wss verified against
+// system roots, which a test upstream cannot satisfy.
+var wsEntryPaths = []struct {
+	name string
+	open func(t *testing.T, target string) (net.Conn, *bufio.Reader)
+}{
+	{"http listener", func(t *testing.T, _ string) (net.Conn, *bufio.Reader) {
+		_, httpAddr, _, _ := startProxy(t)
+		conn, err := net.DialTimeout("tcp", httpAddr, 5*time.Second)
+		require.NoError(t, err)
+		t.Cleanup(func() { _ = conn.Close() })
+		return conn, bufio.NewReader(conn)
+	}},
+	{"connect tunnel", func(t *testing.T, target string) (net.Conn, *bufio.Reader) {
+		_, tunnelAddr, _ := startTunnelProxy(t, nil)
+		return dialCONNECT(t, tunnelAddr, target)
+	}},
+	{"socks5 tunnel", func(t *testing.T, target string) (net.Conn, *bufio.Reader) {
+		_, tunnelAddr, _ := startTunnelProxy(t, nil)
+		return dialSOCKS5(t, tunnelAddr, target)
+	}},
+}
+
+// The relay must close the client when the upstream hangs up; the
+// pre-fix code only did so for bare *net.TCPConn clients, so tunnelled
+// clients hung until they gave up.
+func TestWebSocket_UpstreamClosePropagatesToClient(t *testing.T) {
+	for _, path := range wsEntryPaths {
+		t.Run(path.name, func(t *testing.T) {
+			// Upstream hangs up right after the handshake.
+			target := startWebSocketUpstream(t, func(net.Conn, *bufio.Reader) {})
+			conn, br := path.open(t, target)
+			wsUpgrade(t, conn, br, target)
+
+			require.NoError(t, conn.SetReadDeadline(time.Now().Add(5*time.Second)))
+			_, err := br.ReadByte()
+			require.ErrorIs(t, err, io.EOF)
+		})
+	}
+}
+
+// The relay must close the upstream when the client hangs up, or every
+// abandoned client leaks an upstream socket.
+func TestWebSocket_ClientClosePropagatesToUpstream(t *testing.T) {
+	for _, path := range wsEntryPaths {
+		t.Run(path.name, func(t *testing.T) {
+			upstreamRead := make(chan error, 1)
+			target := startWebSocketUpstream(t, func(conn net.Conn, br *bufio.Reader) {
+				_ = conn.SetReadDeadline(time.Now().Add(5 * time.Second))
+				_, err := br.ReadByte()
+				upstreamRead <- err
+			})
+			conn, br := path.open(t, target)
+			wsUpgrade(t, conn, br, target)
+
+			require.NoError(t, conn.Close())
+			select {
+			case err := <-upstreamRead:
+				require.ErrorIs(t, err, io.EOF)
+			case <-time.After(5 * time.Second):
+				t.Fatal("upstream did not observe the client close")
+			}
+		})
+	}
+}
+
+// TestServeOneHTTPConn_HijackWaitsForHandler pins the contract that lets
+// hijacking handlers (WebSocket relays, CONNECT tunnels) survive their
+// callers' deferred conn.Close(): serveOneHTTPConn must not return until a
+// hijacking handler has finished with the connection. This covers the TLS
+// MITM branch too, which cannot be exercised end-to-end because
+// handleWebSocket verifies upstream certificates against system roots.
+func TestServeOneHTTPConn_HijackWaitsForHandler(t *testing.T) {
+	clientConn, serverConn := net.Pipe()
+	defer clientConn.Close()
+
+	release := make(chan struct{})
+	serveReturned := make(chan struct{})
+
+	go func() {
+		defer close(serveReturned)
+		err := serveOneHTTPConn(serverConn, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			// Background HTTP handler: report failures via t.Error.
+			hj, ok := w.(http.Hijacker)
+			if !ok {
+				t.Error("hijacking not supported")
+				return
+			}
+			conn, rw, err := hj.Hijack()
+			if err != nil {
+				t.Errorf("hijack: %v", err)
+				return
+			}
+			defer conn.Close()
+			if _, err := rw.WriteString("HTTP/1.1 101 Switching Protocols\r\n\r\n"); err != nil {
+				t.Errorf("write 101: %v", err)
+				return
+			}
+			if err := rw.Flush(); err != nil {
+				t.Errorf("flush 101: %v", err)
+				return
+			}
+			<-release
+		}))
+		if err != nil {
+			t.Errorf("serveOneHTTPConn: %v", err)
+		}
+	}()
+
+	_, err := clientConn.Write([]byte("GET /ws HTTP/1.1\r\nHost: example.com\r\n\r\n"))
+	require.NoError(t, err)
+
+	// Read the 101 status line so the hijack has definitely happened.
+	br := bufio.NewReader(clientConn)
+	statusLine, err := br.ReadString('\n')
+	require.NoError(t, err)
+	require.Contains(t, statusLine, "101")
+
+	select {
+	case <-serveReturned:
+		t.Fatal("serveOneHTTPConn returned while the hijacking handler was still running")
+	case <-time.After(100 * time.Millisecond):
+	}
+
+	close(release)
+	select {
+	case <-serveReturned:
+	case <-time.After(5 * time.Second):
+		t.Fatal("serveOneHTTPConn did not return after the hijacking handler finished")
+	}
+}
+
+func TestTunnel_HandshakeTimeouts(t *testing.T) {
+	p, tunnelAddr, _ := startTunnelProxy(t, nil)
+	p.tunnelHandshakeTimeout.Store(int64(100 * time.Millisecond))
+
+	cases := []struct {
+		name  string
+		setup func(t *testing.T, conn net.Conn)
+	}{
+		{
+			name:  "stalled initial peek",
+			setup: func(t *testing.T, conn net.Conn) {},
+		},
+		{
+			name: "stalled socks5 negotiation",
+			setup: func(t *testing.T, conn net.Conn) {
+				_, err := conn.Write([]byte{0x05})
+				require.NoError(t, err)
+			},
+		},
+		{
+			name: "stalled after CONNECT 200",
+			setup: func(t *testing.T, conn net.Conn) {
+				_, err := fmt.Fprintf(conn, "CONNECT stall.example.com:443 HTTP/1.1\r\nHost: stall.example.com:443\r\n\r\n")
+				require.NoError(t, err)
+				resp, err := http.ReadResponse(bufio.NewReader(conn), nil)
+				require.NoError(t, err)
+				require.Equal(t, http.StatusOK, resp.StatusCode)
+				require.NoError(t, resp.Body.Close())
+			},
+		},
+		{
+			name: "stalled MITM TLS handshake",
+			setup: func(t *testing.T, conn net.Conn) {
+				_, err := fmt.Fprintf(conn, "CONNECT stall.example.com:443 HTTP/1.1\r\nHost: stall.example.com:443\r\n\r\n")
+				require.NoError(t, err)
+				resp, err := http.ReadResponse(bufio.NewReader(conn), nil)
+				require.NoError(t, err)
+				require.Equal(t, http.StatusOK, resp.StatusCode)
+				require.NoError(t, resp.Body.Close())
+				_, err = conn.Write([]byte{0x16})
+				require.NoError(t, err)
+			},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			conn, err := net.DialTimeout("tcp", tunnelAddr, 5*time.Second)
+			require.NoError(t, err)
+			defer conn.Close()
+
+			tc.setup(t, conn)
+
+			require.NoError(t, conn.SetReadDeadline(time.Now().Add(2*time.Second)))
+			buf := make([]byte, 1)
+			_, err = conn.Read(buf)
+			require.ErrorIs(t, err, io.EOF)
+		})
+	}
+}
+
+// allowlistFromYAML builds the allowlist transform from its YAML config, the
+// same way the proxy does at startup.
+func allowlistFromYAML(t *testing.T, cfg string) transform.Transformer {
+	t.Helper()
+	var node yaml.Node
+	require.NoError(t, yaml.Unmarshal([]byte(cfg), &node))
+	factory, err := transform.Lookup("allowlist")
+	require.NoError(t, err)
+	tr, err := factory(*node.Content[0], testLogger())
+	require.NoError(t, err)
+	return tr
+}
+
+// Rules with methods or paths must not block the tunnel itself. The CONNECT
+// preflight matches on host only, the requests inside the MITM tunnel are
+// still checked against methods and paths.
+func TestTunnel_CONNECT_MITM_AllowlistMethodAndPathRules(t *testing.T) {
+	const host = "mitm.example.com"
+	al := allowlistFromYAML(t, `
+rules:
+  - host: "mitm.example.com"
+    methods: ["GET"]
+    paths: ["/allowed"]
+`)
+	conn, br := dialMITMTunnel(t, []transform.Transformer{al}, host)
+
+	cases := []struct {
+		name, method, target string
+		want                 int
+	}{
+		{"allowed method and path", http.MethodGet, "/allowed", http.StatusOK},
+		{"wrong path", http.MethodGet, "/other", http.StatusForbidden},
+		{"wrong method", http.MethodPost, "/allowed", http.StatusForbidden},
+		{"CONNECT inside the tunnel", http.MethodConnect, host + ":443", http.StatusForbidden},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			require.Equal(t, tc.want, tunnelRequestStatus(t, conn, br, tc.method, tc.target, host))
+		})
+	}
+}
+
+// dialMITMTunnel starts a proxy with the given transforms whose upstream is a
+// local TLS server, opens a CONNECT tunnel to host:443 and completes the TLS
+// handshake against the proxy CA.
+func dialMITMTunnel(t *testing.T, transforms []transform.Transformer, host string) (*tls.Conn, *bufio.Reader) {
+	t.Helper()
+	upstream := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}))
+	t.Cleanup(upstream.Close)
+
+	p, tunnelAddr, caPool := startTunnelProxy(t, transforms)
+	p.transport = &http.Transport{
+		TLSClientConfig: &tls.Config{InsecureSkipVerify: true},
+		DialContext: func(ctx context.Context, network, _ string) (net.Conn, error) {
+			return (&net.Dialer{Timeout: 5 * time.Second}).DialContext(ctx, network, upstream.Listener.Addr().String())
+		},
+	}
+
+	conn, _ := dialCONNECT(t, tunnelAddr, host+":443")
+	tlsConn := tls.Client(conn, &tls.Config{RootCAs: caPool, ServerName: host})
+	t.Cleanup(func() { _ = tlsConn.Close() })
+	require.NoError(t, tlsConn.Handshake())
+	return tlsConn, bufio.NewReader(tlsConn)
+}
+
+// tunnelRequestStatus writes a raw request into the tunnel and returns the
+// response status. The request-target is written as-is.
+func tunnelRequestStatus(t *testing.T, conn *tls.Conn, br *bufio.Reader, method, target, host string) int {
+	t.Helper()
+	_, err := fmt.Fprintf(conn, "%s %s HTTP/1.1\r\nHost: %s\r\nContent-Length: 0\r\n\r\n", method, target, host)
+	require.NoError(t, err)
+	resp, err := http.ReadResponse(br, nil)
+	require.NoError(t, err)
+	_, err = io.ReadAll(resp.Body)
+	require.NoError(t, err)
+	require.NoError(t, resp.Body.Close())
+	return resp.StatusCode
 }

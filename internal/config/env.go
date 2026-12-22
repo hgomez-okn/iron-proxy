@@ -4,12 +4,23 @@ import (
 	"fmt"
 	"os"
 	"strconv"
+	"strings"
 	"time"
+
+	"gopkg.in/yaml.v3"
+
+	"github.com/ironsh/iron-proxy/internal/dnsguard"
 )
 
 // applyEnvOverrides layers IRON_* environment variables on top of an existing
 // Config. Only non-empty environment variables override the corresponding field.
 func applyEnvOverrides(cfg *Config) error {
+	if raw := os.Getenv("IRON_SSH_CONFIG_JSON"); raw != "" {
+		if yaml.Unmarshal([]byte(raw), &cfg.SSH) != nil {
+			return fmt.Errorf("IRON_SSH_CONFIG_JSON is invalid")
+		}
+	}
+
 	if v := os.Getenv("IRON_DNS_ENABLED"); v != "" {
 		b, err := strconv.ParseBool(v)
 		if err != nil {
@@ -34,6 +45,22 @@ func applyEnvOverrides(cfg *Config) error {
 	}
 	if v := os.Getenv("IRON_PROXY_TUNNEL_LISTEN"); v != "" {
 		cfg.Proxy.TunnelListen = v
+	}
+	if v := os.Getenv("IRON_TENANCY_ENABLED"); v != "" {
+		b, err := strconv.ParseBool(v)
+		if err != nil {
+			return fmt.Errorf("IRON_TENANCY_ENABLED: %w", err)
+		}
+		cfg.Tenancy.Enabled = b
+	}
+	if v := os.Getenv("IRON_TENANCY_TOKEN_ISSUER"); v != "" {
+		cfg.Tenancy.Token.Issuer = v
+	}
+	if v := os.Getenv("IRON_TENANCY_TOKEN_AUDIENCE"); v != "" {
+		cfg.Tenancy.Token.Audience = v
+	}
+	if v := os.Getenv("IRON_TENANCY_CONFIG_URL"); v != "" {
+		cfg.Tenancy.Config.URL = v
 	}
 	if v := os.Getenv("IRON_TLS_MODE"); v != "" {
 		cfg.TLS.Mode = v
@@ -94,6 +121,18 @@ func applyEnvOverrides(cfg *Config) error {
 		cfg.Proxy.UpstreamResponseHeaderTimeout = Duration(d)
 	}
 
+	if v := os.Getenv("IRON_PROXY_UPSTREAM_DENY_CIDRS"); v != "" {
+		cidrs, err := splitCIDREnvList(v)
+		if err != nil {
+			return fmt.Errorf("IRON_PROXY_UPSTREAM_DENY_CIDRS: %w", err)
+		}
+		if err := dnsguard.ValidateCIDRs(cidrs); err != nil {
+			return fmt.Errorf("IRON_PROXY_UPSTREAM_DENY_CIDRS: %w", err)
+		}
+		cfg.Proxy.UpstreamDenyCIDRs.Values = cidrs
+		cfg.Proxy.UpstreamDenyCIDRs.Set = true
+	}
+
 	if v := os.Getenv("IRON_CONTROL_PLANE_POLL_INTERVAL"); v != "" {
 		d, err := time.ParseDuration(v)
 		if err != nil {
@@ -103,4 +142,17 @@ func applyEnvOverrides(cfg *Config) error {
 	}
 
 	return nil
+}
+
+func splitCIDREnvList(v string) ([]string, error) {
+	parts := strings.Split(v, ",")
+	values := make([]string, 0, len(parts))
+	for _, part := range parts {
+		trimmed := strings.TrimSpace(part)
+		if trimmed == "" {
+			return nil, fmt.Errorf("empty CIDR entry")
+		}
+		values = append(values, trimmed)
+	}
+	return values, nil
 }
