@@ -47,6 +47,33 @@ func ShortCircuitAction(traces []TransformTrace) TransformAction {
 	return ActionContinue
 }
 
+// ForbiddenTextResponse builds the synthetic 403 response a transform returns
+// on ActionReject when it wants a config-supplied plain text body instead of
+// the default empty one. An empty text yields the same shape as the default
+// rejection (no body). The text must come from configuration only: request
+// data is never reflected into rejection responses.
+func ForbiddenTextResponse(req *http.Request, text string) *http.Response {
+	resp := &http.Response{
+		StatusCode: http.StatusForbidden,
+		Status:     "403 Forbidden",
+		Proto:      "HTTP/1.1",
+		ProtoMajor: 1,
+		ProtoMinor: 1,
+		Header: http.Header{
+			"Content-Type":           {"text/plain"},
+			"X-Content-Type-Options": {"nosniff"},
+		},
+		Request: req,
+	}
+	if text == "" {
+		resp.Body = http.NoBody
+		return resp
+	}
+	resp.Body = NewBufferedBodyFromBytes([]byte(text))
+	resp.ContentLength = int64(len(text))
+	return resp
+}
+
 // Mode identifies how the proxy obtained the request being transformed.
 type Mode int
 

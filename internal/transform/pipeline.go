@@ -126,17 +126,7 @@ func (p *Pipeline) EmitAudit(result *PipelineResult) {
 }
 
 func forbiddenResponse(req *http.Request) *http.Response {
-	return &http.Response{
-		StatusCode:    http.StatusForbidden,
-		Status:        "403 Forbidden",
-		Proto:         "HTTP/1.1",
-		ProtoMajor:    1,
-		ProtoMinor:    1,
-		Header:        http.Header{"Content-Type": {"text/plain"}},
-		Body:          http.NoBody,
-		Request:       req,
-		ContentLength: 0,
-	}
+	return ForbiddenTextResponse(req, "")
 }
 
 // AuditFunc returns the registered audit callback, or nil.

@@ -3,6 +3,7 @@ package transform
 import (
 	"context"
 	"errors"
+	"io"
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
@@ -91,6 +92,27 @@ func TestPipeline_RequestRejectShortCircuits(t *testing.T) {
 	require.Equal(t, 0, t2.reqCalls)
 	require.Len(t, traces, 1)
 	require.Equal(t, ActionReject, traces[0].Action)
+}
+
+func TestPipeline_RequestRejectDefaultShape(t *testing.T) {
+	t1 := &stubTransform{
+		name:      "blocker",
+		reqResult: &TransformResult{Action: ActionReject},
+	}
+	p := NewPipeline([]Transformer{t1}, BodyLimits{}, testLogger())
+
+	req := httptest.NewRequest("GET", "http://example.com/", nil)
+	wrapBody(req)
+	var traces []TransformTrace
+	resp, err := p.ProcessRequest(context.Background(), &TransformContext{}, req, &traces)
+	require.NoError(t, err)
+	require.NotNil(t, resp)
+	require.Equal(t, http.StatusForbidden, resp.StatusCode)
+	require.Equal(t, "text/plain", resp.Header.Get("Content-Type"))
+	require.Equal(t, "nosniff", resp.Header.Get("X-Content-Type-Options"))
+	body, err := io.ReadAll(resp.Body)
+	require.NoError(t, err)
+	require.Empty(t, body)
 }
 
 func TestPipeline_RequestRejectCustomResponse(t *testing.T) {

@@ -96,6 +96,8 @@ transforms:
       # When true, log requests that would be blocked but allow them through.
       # Useful for rolling out allowlist rules without breaking existing traffic.
       # warn: true
+      # 403 body served when the request host is not listed at all.
+      reject_text: "destination not allowed by egress policy"
       # Simple form: allow all methods and paths to these hosts
       domains:
         - "registry.npmjs.org"
@@ -107,6 +109,9 @@ transforms:
         - host: "api.openai.com"
           methods: ["POST"]
           paths: ["/v1/*"]
+          # 403 body served when the host is listed but the
+          # method/path do not match this rule.
+          reject_text: "api.openai.com: POST /v1/* only"
         - host: "*.anthropic.com"
           methods: ["POST"]
           paths: ["/v1/messages", "/v1/complete"]

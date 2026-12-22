@@ -286,6 +286,33 @@ Unmatched requests get a `403 Forbidden`.
 Domain patterns use glob matching: `*.example.com` matches any subdomain and
 `example.com` itself.
 
+**Rejection text:** Set `reject_text` to serve a plain text body in the 403
+instead of an empty one. Two levels:
+
+- **Global** (`reject_text` at the transform level): used when the request host
+  is not listed at all (no rule host, domain glob, or CIDR matches).
+- **Per rule** (`reject_text` on a rule): used when the host matches a listed
+  rule but the method/path do not. When several rules match the same host, the
+  first rule in config order supplies the text.
+
+When neither applies, the 403 keeps its empty body. The text is served as-is
+(`text/plain`); request data is never reflected into it.
+
+```yaml
+transforms:
+  - name: allowlist
+    config:
+      # 403 body for hosts absent from the allowlist
+      reject_text: "destination not allowed by egress policy"
+      domains:
+        - "api.openai.com"
+      rules:
+        - host: "*.anthropic.com"
+          methods: ["POST"]
+          # 403 body when the host is listed but the request breaks the rule
+          reject_text: "*.anthropic.com: POST only"
+```
+
 **Warn mode:** Set `warn: true` to observe what the allowlist would block without
 actually enforcing it. Requests that would be rejected are allowed through but
 annotated with `"action": "warn"` in the transform trace. This is useful for
